@@ -202,3 +202,4 @@ python build_html.py   # -> electricity_map.html
 ## Also here
 
 - **[netwatch](netwatch/README.md)** — logs the devices that connect to a home network and flags unknown ones. Runs on a Raspberry Pi; unrelated to the maps, and its log stays on the Pi (optional phone alerts go through ntfy)
+- **[camwatch](camwatch/README.md)** — records home cameras on a Raspberry Pi and keeps only clips with people, vehicles or pets. Unrelated to the maps; footage and passwords stay on the Pi

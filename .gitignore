@@ -19,3 +19,8 @@ gpp.html
 *.db-journal
 netwatch/*.csv
 network-log*.csv
+
+# camwatch: camera passwords and footage — this repo is public
+camwatch.ini
+camwatch/**/*.mp4
+camwatch/**/*.jpg
