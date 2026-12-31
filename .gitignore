@@ -13,3 +13,9 @@ __pycache__/
 # Raw source downloads for the electricity map — re-fetched by build_data.py
 owid_mix.csv
 gpp.html
+
+# netwatch logs reveal who is home and when — this repo is public
+*.db
+*.db-journal
+netwatch/*.csv
+network-log*.csv
