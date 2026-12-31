@@ -198,3 +198,7 @@ run, then rebuilds the self-contained HTML):
 python build_data.py   # -> mapdata.json
 python build_html.py   # -> electricity_map.html
 ```
+
+## Also here
+
+- **[netwatch](netwatch/README.md)** — logs the devices that connect to a home network and flags unknown ones. Runs on a Raspberry Pi; unrelated to the maps, and its log never leaves the Pi
