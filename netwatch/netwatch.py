@@ -9,7 +9,8 @@ systemd). It finds devices two ways:
                when it joins, which catches visitors between two scans
 
 Everything is kept in a local SQLite file. The other commands only read or
-label what is in it. Nothing is ever sent outside the local network.
+label what is in it. Nothing leaves the local network unless you switch on phone
+alerts (`netwatch alerts on`), which send a short message through ntfy.
 
 Python 3.9+, standard library only. The monitor is Linux only (AF_PACKET).
 """
@@ -19,10 +20,13 @@ import argparse
 import csv
 import ctypes
 import datetime as dt
+import http.client
 import ipaddress
+import json
 import os
 import queue
 import re
+import secrets
 import select
 import signal
 import socket
@@ -31,6 +35,8 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 DEFAULT_DB = "/var/lib/netwatch/netwatch.db"
@@ -43,6 +49,12 @@ OFFLINE_AFTER = 15 * 60  # silence before a device counts as disconnected;
 ASK_NAMES_EVERY = 10 * 60
 MAX_HOSTS = 1024         # largest subnet that is swept in full
 CLOCK_JUMP = 60
+
+NTFY_SERVER = "https://ntfy.sh"
+ALERT_DELAY = 90         # let a new device say what it is before alerting
+ALERT_GAP = 10 * 60      # at most one alert per 10 minutes, covering everything
+                         # new since; keeps within ntfy.sh's 250 messages a day
+ALERT_RETRY = 2 * 60
 
 ETH_ARP, ETH_IP = 0x0806, 0x0800
 BROADCAST = b"\xff" * 6
@@ -181,6 +193,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS pending_alerts (mac TEXT PRIMARY KEY, queued REAL);
 """
 
 
@@ -255,6 +269,8 @@ class Store:
                                 " VALUES (?,?,1,?,?,?)",
                                 (mac, vendor_of(mac, self.vendors), ip, now, now))
                 self.event("new device", mac, ip)
+                if alert_target(self.db):
+                    self.db.execute("INSERT OR IGNORE INTO pending_alerts VALUES (?,?)", (mac, now))
             elif not was_online:
                 self.db.execute("UPDATE devices SET online = 1, last_seen = ? WHERE mac = ?", (now, mac))
                 self.event("connected", mac, ip or self.current_ip[mac])
@@ -322,6 +338,88 @@ class Store:
                                 [(wall, mac) for mac, (_, wall) in self.online.items()])
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('heartbeat', ?)", (now,))
         self.clock_offset = offset
+
+
+# ---------------------------------------------------------------- phone alerts
+
+def alert_target(db):
+    """(server, topic) to send alerts to, or None when they are off."""
+    settings = {r["key"]: r["value"] for r in db.execute("SELECT * FROM settings")}
+    return (settings["ntfy_server"], settings["ntfy_topic"]) if "ntfy_topic" in settings else None
+
+
+def send_ntfy(server, topic, title, message):
+    """Send one notification. Returns '' on success, or what went wrong."""
+    body = json.dumps({"topic": topic, "title": title, "message": message,
+                       "priority": 4, "tags": ["warning"]}).encode()
+    try:
+        request = urllib.request.Request(server + "/", body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            # Any web page can answer 200; only ntfy answers with the message.
+            if json.loads(response.read(65536)).get("event") == "message":
+                return ""
+        return "the server did not accept the message"
+    except urllib.error.HTTPError as e:
+        return f"the server answered {e.code} {e.reason}"
+    except (OSError, http.client.HTTPException, ValueError, AttributeError) as e:
+        return clean(getattr(e, "reason", None) or e, 200) or type(e).__name__
+
+
+def alert_text(rows):
+    title = ("Unknown device on your network" if len(rows) == 1
+             else f"{len(rows)} unknown devices on your network")
+    lines = []
+    for r in rows[:5]:
+        what, details = what_is_it(r)
+        joined = dt.datetime.fromtimestamp(r["first_seen"]).strftime("%a %H:%M")
+        lines.append(f"{what} ({details or 'no details'}), {r['ip'] or 'no IP yet'}, joined {joined}")
+    if len(rows) > 5:
+        lines.append(f"...and {len(rows) - 5} more")
+    return title, "\n".join([*lines, "If you recognise it, run: netwatch review"])
+
+
+class Alerter:
+    """Sends the alerts queued by Store. The queue is in the database, so an
+    alert survives a restart or an internet outage and goes out afterwards."""
+
+    def __init__(self, db, delay=ALERT_DELAY, gap=ALERT_GAP, retry=ALERT_RETRY):
+        self.db, self.delay, self.gap, self.retry = db, delay, gap, retry
+        self.results = queue.Queue()
+        self.sending, self.not_before, self.failing = [], 0.0, False
+
+    def tick(self, store):
+        """Called every few seconds. Never blocks: sending is done in a thread."""
+        if self.sending:
+            try:
+                error = self.results.get_nowait()
+            except queue.Empty:
+                return
+            self._sent(store, error)
+        if time.monotonic() < self.not_before:
+            return
+        target = alert_target(self.db)
+        if not target:
+            return
+        rows = self.db.execute("SELECT d.*, p.queued FROM pending_alerts p JOIN devices d USING (mac)"
+                               " WHERE NOT d.known ORDER BY p.queued").fetchall()
+        # abs(): the Pi's clock can be set back after boot
+        if not any(abs(time.time() - r["queued"]) >= self.delay for r in rows):
+            return
+        self.sending = [(r["mac"], r["ip"]) for r in rows]
+        message = alert_text(rows)
+        threading.Thread(target=lambda: self.results.put(send_ntfy(*target, *message)),
+                         daemon=True).start()
+
+    def _sent(self, store, error):
+        self.not_before = time.monotonic() + (self.retry if error else self.gap)
+        with self.db:
+            if error and not self.failing:
+                store.event("alert failed", detail=f"{error}; will keep trying")
+            if not error:
+                for mac, ip in self.sending:
+                    self.db.execute("DELETE FROM pending_alerts WHERE mac = ?", (mac,))
+                    store.event("alert sent", mac, ip)
+        self.failing, self.sending = bool(error), []
 
 
 # --------------------------------------------------------------------- packets
@@ -501,8 +599,9 @@ def packet_socket(iface, ethertype, bpf=()):
 
 
 class Monitor:
-    def __init__(self, store, iface, scan_every=SCAN_EVERY):
-        self.store, self.iface, self.scan_every = store, iface, scan_every
+    def __init__(self, store, alerter, iface, scan_every=SCAN_EVERY):
+        self.store, self.alerter = store, alerter
+        self.iface, self.scan_every = iface, scan_every
         self.my_mac, self.net = interface_info(iface)
         self.arp = packet_socket(iface, ETH_ARP)
         self.udp = packet_socket(iface, ETH_IP, UDP_FILTER)
@@ -537,6 +636,7 @@ class Monitor:
             self.store.flush()
             while (left := started + self.scan_every - time.monotonic()) > 0:
                 self.listen(min(left, 5))
+                self.alerter.tick(self.store)
 
     def scan(self):
         self.my_mac, self.net = interface_info(self.iface)     # may change with DHCP
@@ -635,12 +735,13 @@ def cmd_run(args):
     store = Store(open_db(args.db, create=True), load_vendors(), args.offline_after)
     if not store.vendors:
         print("warning: no maker list; install the ieee-data package", flush=True)
+    alerter = Alerter(store.db, args.alert_delay)
     started, down = False, ""
     try:
         while True:
             monitor = None
             try:
-                monitor = Monitor(store, args.interface or default_interface(), args.scan_every)
+                monitor = Monitor(store, alerter, args.interface or default_interface(), args.scan_every)
                 where = f"{monitor.net.network} on {monitor.iface}"
                 if not started:
                     store.start(f"watching {where}")
@@ -790,6 +891,49 @@ def cmd_review(args):
         print()
 
 
+def cmd_alerts(args):
+    db = open_db(args.db)
+    db.executescript(SCHEMA)       # the log may date from before alerts existed
+    target = alert_target(db)
+    if args.action == "on":
+        server = (args.server or (target[0] if target else NTFY_SERVER)).rstrip("/")
+        if not re.match(r"https?://[^/]", server):
+            sys.exit("The server must be a URL such as https://ntfy.sh")
+        # Anyone who knows the topic can read the alerts, so it has to be unguessable.
+        topic = target[1] if target else "netwatch-" + "".join(
+            secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(16))
+        with db:
+            db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                           [("ntfy_server", server), ("ntfy_topic", topic)])
+        print("Phone alerts are on.\n\n"
+              "1. Install the ntfy app on your phone (App Store, Google Play or F-Droid).\n"
+              "2. In the app, subscribe to this topic"
+              + ("" if server == NTFY_SERVER else f" on the server {server}")
+              + f":\n\n     {topic}\n\n"
+              "3. Check that it works: netwatch alerts test\n\n"
+              "Treat the topic like a password: whoever knows it can read your alerts.")
+        waiting = db.execute("SELECT COUNT(*) FROM devices WHERE known = 0").fetchone()[0]
+        if waiting:
+            print(f"\n{waiting} unknown device(s) already in the log will not trigger an alert."
+                  " Check them with: netwatch review")
+    elif args.action == "off":
+        with db:
+            db.execute("DELETE FROM settings WHERE key LIKE 'ntfy_%'")
+            db.execute("DELETE FROM pending_alerts")
+        print("Phone alerts are off. Turning them on again will create a new topic.")
+    elif not target:
+        sys.exit("Phone alerts are off. Turn them on with: netwatch alerts on")
+    elif args.action == "test":
+        error = send_ntfy(*target, "netwatch test", "Phone alerts are working.")
+        sys.exit(f"Could not send: {error}" if error else print("Sent. It should reach your phone shortly."))
+    else:
+        print(f"Phone alerts are on.\nServer: {target[0]}\nTopic:  {target[1]}")
+        count = db.execute("SELECT COUNT(*) FROM pending_alerts JOIN devices USING (mac)"
+                           " WHERE NOT known").fetchone()[0]
+        if count:
+            print(f"{count} device(s) waiting to be sent.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="netwatch", description=__doc__.split("\n")[0])
     parser.add_argument("--db", default=os.environ.get("NETWATCH_DB", DEFAULT_DB), help="log file")
@@ -819,10 +963,16 @@ def main(argv=None):
     p.add_argument("device", help="MAC address, or IP address of an online device")
     p.set_defaults(func=cmd_unknown)
 
+    p = sub.add_parser("alerts", help="phone alerts for new unknown devices")
+    p.add_argument("action", nargs="?", choices=["status", "on", "test", "off"], default="status")
+    p.add_argument("--server", help=f"your own ntfy server (default: {NTFY_SERVER})")
+    p.set_defaults(func=cmd_alerts)
+
     p = sub.add_parser("run", help="the monitor itself (normally run by systemd)")
     p.add_argument("--interface", help="network interface (default: the one with the default route)")
     p.add_argument("--scan-every", type=int, default=SCAN_EVERY, metavar="SECONDS")
     p.add_argument("--offline-after", type=int, default=OFFLINE_AFTER, metavar="SECONDS")
+    p.add_argument("--alert-delay", type=int, default=ALERT_DELAY, metavar="SECONDS")
     p.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)

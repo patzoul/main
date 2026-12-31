@@ -51,3 +51,4 @@ sleep 3
 systemctl --no-pager --lines=5 status netwatch
 echo
 echo "Installed. Give it 15 minutes, then name your own devices with: netwatch review"
+echo "Then, for phone alerts about new unknown devices: netwatch alerts on"

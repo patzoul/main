@@ -25,6 +25,12 @@ recognise, and leave the rest flagged:
 netwatch review
 ```
 
+Then, if you want them, switch on [phone alerts](#phone-alerts):
+
+```bash
+netwatch alerts on
+```
+
 To update later: `git pull && sudo ./install.sh`. The log is kept.
 
 ## Use
@@ -37,6 +43,7 @@ To update later: `git pull && sudo ./install.sh`. The log is kept.
 | `netwatch review` | walks through the unknown devices so you can name them |
 | `netwatch known <mac or ip> <name>` | marks one device as known |
 | `netwatch unknown <mac or ip>` | flags it again |
+| `netwatch alerts` | whether phone alerts are on, and their topic |
 
 From Windows or a Mac, use SSH. With `--csv` you get a file for Excel:
 
@@ -45,6 +52,24 @@ ssh pi@raspberrypi netwatch log --unknown
 ssh pi@raspberrypi netwatch log --since 30d --csv > network-log.csv
 ssh -t pi@raspberrypi netwatch review
 ```
+
+## Phone alerts
+
+Off by default. `netwatch alerts on` prints a private topic; subscribe to it in
+the free [ntfy](https://ntfy.sh) app (iPhone or Android, no account needed), then
+run `netwatch alerts test`. `netwatch alerts off` stops them.
+
+You get one alert per new unknown device, about a minute and a half after it
+joins, so that it has time to identify itself. Alerts are at least 10 minutes
+apart; devices that turn up in between share the next one. If the internet is
+down, the alert is sent once it is back. Name your own devices first: devices
+already in the log when you switch alerts on never trigger one.
+
+An alert contains the device's likely type, name, manufacturer, local IP address
+and the time it joined. It passes through ntfy.sh, a third-party service, and
+**anyone who knows the topic can read it**, so treat the topic like a password.
+If it leaks, turn alerts off and on again to get a new one. To avoid the third
+party, run your own ntfy server and use `netwatch alerts on --server <url>`.
 
 ## How it works
 

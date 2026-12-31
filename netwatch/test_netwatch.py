@@ -26,7 +26,7 @@ def response(*records):
     return struct.pack("!6H", 0, 0x8400, 0, len(records), 0, 0) + b"".join(records)
 
 
-class StoreTest(unittest.TestCase):
+class StoreCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -50,6 +50,8 @@ class StoreTest(unittest.TestCase):
             nw.main(["--db", self.path, *args])
         return out.getvalue()
 
+
+class StoreTest(StoreCase):
     def test_new_device_is_flagged_until_named(self):
         self.assertTrue(self.store.seen(PHONE, "10.0.0.5"))
         self.assertFalse(self.store.seen(PHONE, "10.0.0.5"))
@@ -114,6 +116,98 @@ class StoreTest(unittest.TestCase):
         self.store.seen("01:00:5e:00:00:fb", "10.0.0.5")
         self.store.seen("00:00:00:00:00:00", "10.0.0.5")
         self.assertEqual(self.store.online, {})
+
+
+class AlertTest(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.sent, self.error = [], ""
+        patch = mock.patch.object(nw, "send_ntfy", self.fake_send)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.alerter = nw.Alerter(self.db, delay=0)
+
+    def fake_send(self, server, topic, title, message):
+        self.sent.append((title, message))
+        return self.error
+
+    def tick(self):
+        """Send whatever is due and wait for the outcome to be recorded."""
+        self.alerter.not_before = 0                 # skip the pause between alerts
+        self.alerter.tick(self.store)
+        for _ in range(200):
+            if not self.alerter.sending or not self.alerter.results.empty():
+                break
+            time.sleep(0.01)
+        self.alerter.tick(self.store)
+
+    def test_off_by_default(self):
+        self.store.seen(PHONE, "10.0.0.5")
+        self.tick()
+        self.run_cli("alerts", "on")                # and not retroactive
+        self.tick()
+        self.assertEqual(self.sent, [])
+
+    def test_one_alert_per_new_device(self):
+        self.run_cli("alerts", "on")
+        self.store.seen(PHONE, "10.0.0.5")
+        self.store.learn(PHONE, "kates-iphone", nw.FROM_DHCP)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "Unknown device on your network")
+        self.assertIn("iPhone (kates-iphone, randomised address), 10.0.0.5", self.sent[0][1])
+        self.assertEqual(self.events(PHONE)[-1], ("alert sent", "10.0.0.5"))
+
+    def test_waits_for_the_device_to_identify_itself(self):
+        self.run_cli("alerts", "on")
+        self.alerter.delay = 90
+        self.store.seen(PHONE, "10.0.0.5")
+        self.tick()
+        self.assertEqual(self.sent, [])
+        with self.db:
+            self.db.execute("UPDATE pending_alerts SET queued = queued - 91")
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_alert_if_named_in_time(self):
+        self.run_cli("alerts", "on")
+        self.store.seen(PHONE, "10.0.0.5")
+        self.run_cli("known", PHONE, "Mine")
+        self.tick()
+        self.assertEqual(self.sent, [])
+
+    def test_failure_is_logged_once_and_retried_even_after_restart(self):
+        self.run_cli("alerts", "on")
+        self.store.seen(PHONE, "10.0.0.5")
+        self.error = "no internet"
+        self.tick()
+        self.tick()
+        self.assertEqual(self.run_cli("log", "--csv").count("alert failed"), 1)
+        self.error = ""
+        self.alerter = nw.Alerter(self.db, delay=0)
+        self.tick()
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.events(PHONE)[-1][0], "alert sent")
+
+    def test_flood_becomes_one_short_message(self):
+        self.run_cli("alerts", "on")
+        for i in range(100):
+            self.store.seen(f"da:a1:19:00:01:{i:02x}", f"10.0.0.{i + 1}")
+        self.tick()
+        self.assertEqual(self.sent[0][0], "100 unknown devices on your network")
+        self.assertIn("...and 95 more", self.sent[0][1])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_topic_is_kept_until_switched_off(self):
+        self.run_cli("alerts", "on")
+        first = nw.alert_target(self.db)[1]
+        self.run_cli("alerts", "on", "--server", "http://pi.lan:8080/")
+        self.assertEqual(nw.alert_target(self.db), ("http://pi.lan:8080", first))
+        self.run_cli("alerts", "off")
+        self.assertIsNone(nw.alert_target(self.db))
+        self.run_cli("alerts", "on")
+        self.assertNotEqual(nw.alert_target(self.db)[1], first)
 
 
 class PacketTest(unittest.TestCase):
