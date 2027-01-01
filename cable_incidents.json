@@ -124,5 +124,14 @@
     "cables": ["INDIGO West", "INDIGO Central"],
     "desc": "Two SUBCO-operated cables — INDIGO West (Perth–Singapore/Indonesia) and INDIGO Central (Perth–Sydney) — suffered shunt faults within hours of each other over the weekend, inside Australia's federally declared Submarine Cable Protection Zone off Perth. SUBCO co-CEO Bevan Slattery said the faults occurred in close proximity and flagged what he called suspicious or coincidental vessel activity nearby, prompting a request for the Australian Federal Police to investigate. The AFP confirmed it received a report of crime and was assessing it, but as of publication no cause — accidental (e.g. anchor drag) or deliberate — had been established, and the cables lacked diagnostic systems that would confirm the mechanism until a physical inspection could be carried out.",
     "source": "ABC News, Maritime Executive, Converge Digest, MLQ News, Tom's Hardware"
+  },
+  {
+    "lat": -6.05,
+    "lon": 105.9,
+    "date": "Sep 4, 2026",
+    "title": "Indonesia — Australia-Singapore Cable (ASC) severed off Anyer",
+    "cables": ["Australia-Singapore Cable (ASC)"],
+    "desc": "Vocus reported a complete fiber break on its Australia-Singapore Cable (ASC), disrupting Perth–Singapore connectivity and forcing traffic onto longer detours via the US, Japan and Hong Kong that pushed latency as high as 400ms. Coherent optical time-domain reflectometry testing from Vocus's Perth landing station traced the break to Indonesian waters between Anyer, Java, and Singapore, a shallow, busy shipping lane. The cause had not been disclosed; Vocus said root-cause identification would only be possible once a repair ship recovered the cable, and repairs were further delayed by Indonesian permitting requirements. The break came about a month after unrelated shunt faults hit the nearby INDIGO West and INDIGO Central cables off Perth in early August 2026.",
+    "source": "Light Reading, iTnews, Data Center Dynamics, SubTel Forum"
   }
 ]
